@@ -96,15 +96,29 @@ describe("build_capi_event user_data", () => {
     assert.deepEqual(event.user_data.fn, [sha("mary")]);
   });
 
-  it("hashes case-sensitive externalId without lowercasing it", async () => {
+  it("passes externalId through verbatim, case-sensitive", async () => {
     const { event } = await build_capi_event(payload({ externalId: "ABC123" }));
-    assert.equal(event.user_data.external_id, sha("ABC123"));
-    assert.notEqual(event.user_data.external_id, sha("abc123"));
+    assert.equal(event.user_data.external_id, "ABC123");
+    assert.notEqual(event.user_data.external_id, sha("ABC123"));
   });
 
   it("accepts a single name field as firstName", async () => {
     const { event } = await build_capi_event(payload({ name: "Marius" }));
     assert.deepEqual(event.user_data.fn, [sha("marius")]);
     assert.equal(event.user_data.ln, undefined);
+  });
+
+  it("splits a multi-word name into fn and ln", async () => {
+    const { event } = await build_capi_event(payload({ name: "Marius Trelea" }));
+    assert.deepEqual(event.user_data.fn, [sha("marius")]);
+    assert.deepEqual(event.user_data.ln, [sha("trelea")]);
+  });
+
+  it("lets explicit fn/ln win over a full name", async () => {
+    const { event } = await build_capi_event(
+      payload({ name: "Generic Name", firstName: "Specific", lastName: "Person" }),
+    );
+    assert.deepEqual(event.user_data.fn, [sha("specific")]);
+    assert.deepEqual(event.user_data.ln, [sha("person")]);
   });
 });

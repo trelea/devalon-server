@@ -14,7 +14,11 @@ export interface SignalUserData {
   leadId?: string;
   /** Alias for firstName, for single-name form fields. */
   name?: string;
+  /** Native Meta alias for firstName. */
+  fn?: string;
   firstName?: string;
+  /** Native Meta alias for lastName. */
+  ln?: string;
   lastName?: string;
   ge?: string;
   db?: string;
@@ -139,9 +143,25 @@ function normalize_phone(value: string): string {
   return value.replace(/\D/g, "").replace(/^0+/, "");
 }
 
-/** Lowercase, no punctuation; UTF-8 letters such as `é` are preserved. */
+/** Lowercase, no punctuation, single spaces; UTF-8 letters such as `é` are preserved. */
 function normalize_name(value: string): string {
-  return value.replace(PUNCTUATION_OR_SYMBOL, "").trim().toLowerCase();
+  return value
+    .replace(PUNCTUATION_OR_SYMBOL, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/** Splits a full name into first + rest, mirroring `canonical_user_data()`. */
+function split_full_name(value: string | undefined): {
+  first?: string;
+  last?: string;
+} {
+  if (!value || !value.trim()) return {};
+  const tokens = value.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return {};
+  if (tokens.length === 1) return { first: tokens[0] };
+  return { first: tokens[0], last: tokens.slice(1).join(" ") };
 }
 
 function normalize_gender(value: string): string {
@@ -165,14 +185,11 @@ function normalize_country(value: string): string {
   return value.replace(NON_LETTER, "").toLowerCase();
 }
 
-function normalize_id(value: string): string {
-  return value.trim();
-}
-
 /**
  * Builds one Meta server event. PII is normalized and hashed here, at the
- * boundary to Meta; fbp/fbc/IP/UA and lead_id are deliberately left raw as
- * Meta requires. All hashes are computed in one parallel batch.
+ * boundary to Meta; fbp/fbc/IP/UA, lead_id and external_id are deliberately
+ * left raw as Meta accepts them that way. All hashes are computed in one
+ * parallel batch.
  */
 export async function build_capi_event(
   payload: SignalPayload,
@@ -181,10 +198,38 @@ export async function build_capi_event(
   const params = payload.params ?? {};
   const raw_user_data = payload.user_data ?? {};
 
+  // Meta accepts external_id unhashed and hashes it itself. The client sends
+  // the exact same raw value through Pixel Advanced Matching, so keep it raw.
+  const external_id =
+    (typeof raw_user_data.externalId === "string" &&
+    raw_user_data.externalId.trim()) ||
+    (typeof params.external_id === "string" && params.external_id.trim()) ||
+    undefined;
+
+  // `name` is a convenience field: split it only to fill gaps left by explicit
+  // first/last names, mirroring `canonical_user_data()` on the client.
+  const explicit_first =
+    (typeof raw_user_data.fn === "string" && raw_user_data.fn.trim()) ||
+    (typeof raw_user_data.firstName === "string" &&
+      raw_user_data.firstName.trim()) ||
+    undefined;
+  const explicit_last =
+    (typeof raw_user_data.ln === "string" && raw_user_data.ln.trim()) ||
+    (typeof raw_user_data.lastName === "string" &&
+      raw_user_data.lastName.trim()) ||
+    undefined;
+  const split =
+    (!explicit_first || !explicit_last) &&
+    typeof raw_user_data.name === "string" &&
+    raw_user_data.name.trim()
+      ? split_full_name(raw_user_data.name)
+      : {};
+  const first_name_source = explicit_first ?? split.first;
+  const last_name_source = explicit_last ?? split.last;
+
   const [
     email,
     phone,
-    external_id,
     first_name,
     last_name,
     gender,
@@ -196,13 +241,8 @@ export async function build_capi_event(
   ] = await Promise.all([
     hash_field(raw_user_data.email, normalize_email),
     hash_field(raw_user_data.phone, normalize_phone),
-    hash_field(
-      raw_user_data.externalId ??
-        (typeof params.external_id === "string" ? params.external_id : undefined),
-      normalize_id,
-    ),
-    hash_field(raw_user_data.firstName ?? raw_user_data.name, normalize_name),
-    hash_field(raw_user_data.lastName, normalize_name),
+    hash_field(first_name_source, normalize_name),
+    hash_field(last_name_source, normalize_name),
     hash_field(raw_user_data.ge, normalize_gender),
     hash_field(raw_user_data.db, normalize_date_of_birth),
     hash_field(raw_user_data.ct, normalize_compact),
