@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 
 import {
   allow_request,
+  datacenter_asn,
+  detect_bot,
+  detect_header_mismatch,
   has_browser_headers,
   is_dev_origin,
   normalize_origin,
@@ -21,6 +24,127 @@ function beacon_request(headers: Record<string, string> = {}): Request {
     },
   });
 }
+
+const CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const SAFARI_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+
+function bot_request(
+  headers: Record<string, string> = {},
+  asn?: number | string,
+): Request {
+  return {
+    headers: new Headers(headers),
+    cf: asn === undefined ? undefined : { asn },
+  } as unknown as Request;
+}
+
+describe("detect_bot", () => {
+  it("drops only pure bot ASNs, reporting the matched number", () => {
+    for (const asn of [32934, 398324, 398705, 398722]) {
+      assert.equal(
+        detect_bot(bot_request({ "User-Agent": CHROME_UA }, asn)),
+        `asn:${asn}`,
+      );
+    }
+    assert.equal(
+      detect_bot(bot_request({ "User-Agent": CHROME_UA }, "32934")),
+      "asn:32934",
+    );
+  });
+
+  it("never drops hosting or VPN ASNs on the ASN check alone", () => {
+    for (const asn of [51167, 24940, 60068, 9009, 16509]) {
+      assert.equal(
+        detect_bot(bot_request({ "User-Agent": CHROME_UA }, asn)),
+        undefined,
+      );
+    }
+  });
+
+  it("drops requests without a user agent", () => {
+    assert.equal(detect_bot(bot_request()), "missing_ua");
+  });
+
+  it("drops known crawlers, scrapers, scanners and CLI clients", () => {
+    for (const ua of [
+      "facebookexternalhit/1.1",
+      "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      "curl/8.0",
+      "python-requests/2.31.0",
+      "Bytespider",
+      "Screaming Frog SEO Spider/20.0",
+      "CensysInspect/1.1",
+    ]) {
+      assert.equal(detect_bot(bot_request({ "User-Agent": ua })), "ua_bot", ua);
+    }
+  });
+
+  it("passes normal browser user agents", () => {
+    assert.equal(detect_bot(bot_request({ "User-Agent": CHROME_UA })), undefined);
+    assert.equal(detect_bot(bot_request({ "User-Agent": SAFARI_UA })), undefined);
+  });
+});
+
+describe("datacenter_asn", () => {
+  it("reports cloud, hosting and VPN ASNs", () => {
+    for (const asn of [
+      36352, 51167, 45102, 132203, 136907, 16509, 14618, 15169, 396982, 8075,
+      14061, 24940, 16276, 63949, 20473, 9009, 60068,
+    ]) {
+      assert.equal(datacenter_asn(bot_request({}, asn)), asn, String(asn));
+    }
+  });
+
+  it("ignores pure bot ASNs, residential ASNs and missing cf data", () => {
+    for (const asn of [32934, 398324, 12345]) {
+      assert.equal(datacenter_asn(bot_request({}, asn)), undefined, String(asn));
+    }
+    assert.equal(datacenter_asn(bot_request()), undefined);
+    assert.equal(datacenter_asn(bot_request({}, "not-a-number")), undefined);
+  });
+});
+
+describe("detect_header_mismatch", () => {
+  it("drops a missing Accept-Language", () => {
+    assert.equal(
+      detect_header_mismatch(bot_request({ "User-Agent": CHROME_UA })),
+      "missing_accept_language",
+    );
+  });
+
+  it("drops a Chrome UA without Sec-Fetch-Mode", () => {
+    assert.equal(
+      detect_header_mismatch(
+        bot_request({
+          "User-Agent": CHROME_UA,
+          "Accept-Language": "en-US,en;q=0.9",
+        }),
+      ),
+      "spoofed_chrome_ua",
+    );
+  });
+
+  it("passes real Chrome and non-Chrome browsers", () => {
+    assert.equal(
+      detect_header_mismatch(
+        bot_request({
+          "User-Agent": CHROME_UA,
+          "Accept-Language": "en-US",
+          "Sec-Fetch-Mode": "cors",
+        }),
+      ),
+      undefined,
+    );
+    assert.equal(
+      detect_header_mismatch(
+        bot_request({ "User-Agent": SAFARI_UA, "Accept-Language": "en-US" }),
+      ),
+      undefined,
+    );
+  });
+});
 
 describe("normalize_origin", () => {
   it("normalizes scheme and host, dropping the trailing slash", () => {

@@ -19,6 +19,15 @@ export interface GeoLookupEnv {
   GEO_LOOKUP_KEY?: string | undefined;
 }
 
+/**
+ * The part of the Workers Cache API used here. Structural so a fake can be
+ * injected in Node tests, where the `caches` global does not exist.
+ */
+export interface EdgeCache {
+  match(key: string): Promise<Response | undefined>;
+  put(key: string, value: Response): Promise<void>;
+}
+
 interface CfGeoProperties {
   city?: string | null;
   regionCode?: string | null;
@@ -26,21 +35,40 @@ interface CfGeoProperties {
   country?: string | null;
 }
 
+type GeoSource = "cache" | "providers" | "none";
+
 const DEFAULT_PRIMARY =
   "https://ipwho.is/{ip}?fields=city,region_code,postal,country_code";
 const DEFAULT_SECONDARY = "https://ipapi.co/{ip}/json/";
 const LOOKUP_TIMEOUT_MS = 1_500;
 const MAX_RESPONSE_BYTES = 16 * 1024;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const EMPTY_CACHE_TTL_MS = 60 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 1_000;
+const CACHE_TTL_S = 24 * 60 * 60;
+const CACHE_ORIGIN = "https://geo-cache.internal";
 
-interface CacheEntry {
-  geo: IncomingRequestGeo;
-  expires: number;
+/** `caches.default` is a runtime global; Node has no such global. */
+function default_edge_cache(): EdgeCache | undefined {
+  return (globalThis as { caches?: { default?: EdgeCache } }).caches?.default;
 }
 
-const geo_cache = new Map<string, CacheEntry>();
+/** One JSON line per resolution, in the same shape as the route logger. */
+function log_geo(
+  ip: string,
+  source: GeoSource,
+  providers: string[],
+  geo: IncomingRequestGeo,
+): void {
+  console.info(
+    JSON.stringify({
+      level: "info",
+      event: "geo.resolved",
+      time: new Date().toISOString(),
+      ip,
+      source,
+      ...(providers.length > 0 ? { providers } : {}),
+      geo,
+    }),
+  );
+}
 
 function non_empty(value: string | null | undefined): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
@@ -83,8 +111,9 @@ export function merge_geo_user_data(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-function has_all_geo(geo: IncomingRequestGeo): boolean {
-  return Boolean(geo.city && geo.regionCode && geo.postalCode && geo.country);
+/** City + country are enough: postal/region may not exist for every IP. */
+export function has_sufficient_geo(geo: IncomingRequestGeo): boolean {
+  return Boolean(geo.city && geo.country);
 }
 
 function text_field(data: Record<string, unknown>, key: string): string | undefined {
@@ -110,6 +139,25 @@ function parse_provider_response(raw: unknown): IncomingRequestGeo {
   if (country) geo.country = country;
 
   return geo;
+}
+
+/** Validates the internal shape we write to the cache; empty is a miss. */
+function parse_cached_geo(raw: unknown): IncomingRequestGeo | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+
+  const data = raw as Record<string, unknown>;
+  const geo: IncomingRequestGeo = {};
+  const city = text_field(data, "city");
+  const regionCode = text_field(data, "regionCode");
+  const postalCode = text_field(data, "postalCode");
+  const country = text_field(data, "country");
+
+  if (city) geo.city = city;
+  if (regionCode) geo.regionCode = regionCode;
+  if (postalCode) geo.postalCode = postalCode;
+  if (country) geo.country = country;
+
+  return Object.keys(geo).length > 0 ? geo : undefined;
 }
 
 async function fetch_provider(
@@ -138,38 +186,84 @@ async function fetch_provider(
   }
 }
 
-function read_cache(ip: string): IncomingRequestGeo | undefined {
-  const entry = geo_cache.get(ip);
-  if (!entry) return undefined;
-  if (entry.expires <= Date.now()) {
-    geo_cache.delete(ip);
-    return undefined;
+function provider_name(template: string): string {
+  try {
+    return new URL(template).host;
+  } catch {
+    return template;
   }
-  return entry.geo;
 }
 
-function write_cache(ip: string, geo: IncomingRequestGeo): void {
-  if (geo_cache.size >= MAX_CACHE_ENTRIES) {
-    const oldest = geo_cache.keys().next().value;
-    if (oldest !== undefined) geo_cache.delete(oldest);
+/** Hash the IP so no raw address appears in a cache key, including IPv6. */
+async function cache_key(ip: string): Promise<string> {
+  const bytes = new TextEncoder().encode(ip);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+
+  return `${CACHE_ORIGIN}/geo/${hex}`;
+}
+
+async function read_cached_geo(
+  ip: string,
+  edge: EdgeCache,
+): Promise<IncomingRequestGeo | undefined> {
+  try {
+    const cached = await edge.match(await cache_key(ip));
+    if (!cached) return undefined;
+
+    const body = await cached.text();
+    if (body.length > MAX_RESPONSE_BYTES) return undefined;
+
+    return parse_cached_geo(JSON.parse(body));
+  } catch {
+    // Corrupt entries and cache errors are treated as misses.
+    return undefined;
   }
-  const ttl = Object.keys(geo).length > 0 ? CACHE_TTL_MS : EMPTY_CACHE_TTL_MS;
-  geo_cache.set(ip, { geo, expires: Date.now() + ttl });
+}
+
+async function write_cached_geo(
+  ip: string,
+  geo: IncomingRequestGeo,
+  edge: EdgeCache,
+): Promise<void> {
+  const response = new Response(JSON.stringify(geo), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": `public, max-age=${CACHE_TTL_S}, s-maxage=${CACHE_TTL_S}`,
+    },
+  });
+
+  try {
+    await edge.put(await cache_key(ip), response);
+  } catch {
+    // A cache failure must never affect CAPI delivery.
+  }
 }
 
 /**
  * Fallback chain for fields Cloudflare did not supply: ipwho.is first, then
- * ipapi.co for any remaining gaps. First source wins. Results are cached per IP
- * so repeated events never spend the providers' rate limit twice.
+ * ipapi.co for any remaining gaps. First source wins. The loop stops as soon as
+ * city and country are present, since postal/region are often unavailable.
+ * Only populated results are cached in `caches.default` for 24 hours; empty
+ * results are never cached, so the next event can retry the providers.
  */
 export async function resolve_external_geo(
   ip: string,
   env: GeoLookupEnv,
+  edge: EdgeCache | undefined = default_edge_cache(),
 ): Promise<IncomingRequestGeo> {
   if (!ip) return {};
 
-  const cached = read_cache(ip);
-  if (cached) return cached;
+  if (edge) {
+    const cached = await read_cached_geo(ip, edge);
+    if (cached !== undefined) {
+      log_geo(ip, "cache", [], cached);
+      return cached;
+    }
+  }
 
   const templates = [
     env.GEO_LOOKUP_URL_PRIMARY ?? DEFAULT_PRIMARY,
@@ -177,15 +271,20 @@ export async function resolve_external_geo(
   ].filter((template) => typeof template === "string" && template.trim().length > 0);
 
   const merged: IncomingRequestGeo = {};
+  const providers: string[] = [];
   for (const template of templates) {
+    providers.push(provider_name(template));
     const found = await fetch_provider(template, ip, env.GEO_LOOKUP_KEY);
     if (!merged.city && found.city) merged.city = found.city;
     if (!merged.regionCode && found.regionCode) merged.regionCode = found.regionCode;
     if (!merged.postalCode && found.postalCode) merged.postalCode = found.postalCode;
     if (!merged.country && found.country) merged.country = found.country;
-    if (has_all_geo(merged)) break;
+    if (has_sufficient_geo(merged)) break;
   }
 
-  write_cache(ip, merged);
+  const populated = Object.keys(merged).length > 0;
+  log_geo(ip, populated ? "providers" : "none", providers, merged);
+
+  if (edge && populated) await write_cached_geo(ip, merged, edge);
   return merged;
 }

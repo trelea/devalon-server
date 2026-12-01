@@ -13,6 +13,10 @@ import { get_db, type Env } from "./db.js";
 import { merge_geo_user_data, read_geo, resolve_external_geo } from "./geo.js";
 import {
   allow_request,
+  datacenter_asn,
+  detect_bot,
+  detect_header_mismatch,
+  get_asn,
   has_browser_headers,
   is_dev_origin,
   normalize_origin,
@@ -90,7 +94,10 @@ function parse_user_data(value: unknown): SignalUserData | undefined {
 
 type LogLevel = "info" | "warn" | "error";
 
-/** One JSON line per event; never pass tokens or raw event params here. */
+/**
+ * One JSON line per event; tokens and raw event params are never passed here.
+ * The `geo.*` lines intentionally carry the visitor IP and resolved geo fields.
+ */
 function log(
   level: LogLevel,
   event: string,
@@ -384,6 +391,16 @@ app.patch("/meta-pixel-access-tokens/:pixel_id", async (c) => {
  * can deduplicate the two channels.
  */
 app.post("/:pixel_id/signals", async (c) => {
+  // Layer 0: obvious bots never reach the rate limiter, geo lookup or CAPI.
+  const bot_reason = detect_bot(c.req.raw);
+  if (bot_reason) {
+    log("info", "bot.dropped", {
+      reason: bot_reason,
+      ...(bot_reason.startsWith("asn:") ? { asn: get_asn(c.req.raw) } : {}),
+    });
+    return c.body(null, 204);
+  }
+
   const pixel_id = c.req.param("pixel_id");
 
   if (!PIXEL_ID_PATTERN.test(pixel_id)) {
@@ -495,12 +512,16 @@ app.post("/:pixel_id/signals", async (c) => {
   }
 
   // Layer 1: browser-controlled fetch metadata. Off until enabled per pixel.
-  if (
-    token_row.enforce_browser_checks === 1 &&
-    !has_browser_headers(c.req.raw)
-  ) {
-    log("warn", "signals.rejected", { reason: "browser_headers", pixel_id });
-    return c.json({ error: "Browser request required" }, 403);
+  if (token_row.enforce_browser_checks === 1) {
+    const mismatch = detect_header_mismatch(c.req.raw);
+    if (mismatch) {
+      log("info", "bot.dropped", { reason: mismatch });
+      return c.body(null, 204);
+    }
+    if (!has_browser_headers(c.req.raw)) {
+      log("warn", "signals.rejected", { reason: "browser_headers", pixel_id });
+      return c.json({ error: "Browser request required" }, 403);
+    }
   }
 
   // One origin and one signing secret live on the pixel row itself.
@@ -551,11 +572,12 @@ app.post("/:pixel_id/signals", async (c) => {
 
   // Geo fields are inferred at the edge for every forwarded event. Caller data
   // wins, so a supplied (or pre-hashed) value is never overwritten.
+  const edge_geo = read_geo(c.req.raw);
   const user_data = merge_geo_user_data(
     parsed.user_data !== undefined
       ? parse_user_data(parsed.user_data)
       : undefined,
-    read_geo(c.req.raw),
+    edge_geo,
   );
 
   const payload: SignalPayload = {
@@ -610,10 +632,31 @@ app.post("/:pixel_id/signals", async (c) => {
   // and never reads the body, so a fast 202 is enough. One retry is safe
   // because Meta deduplicates by event_id.
   const deliver = async (): Promise<MetaCapiResult> => {
-    // Runs after the 202 response: fill any geo gaps Cloudflare left, then
-    // build the event with the same normalization and hashing as always.
-    const external_geo = await resolve_external_geo(client_ip ?? "", c.env);
-    const enriched = merge_geo_user_data(payload.user_data, external_geo);
+    // Runs after the 202 response: fill any gaps left by the caller and
+    // Cloudflare, then build the event with the same normalization and hashing.
+    // Merge over the combined user_data so partial edge geo (e.g. st from
+    // request.cf) is never discarded by a narrower provider result.
+    let enriched = user_data;
+    if (Boolean(user_data?.ct && user_data?.country)) {
+      log("info", "geo.skipped", {
+        ip: client_ip ?? "",
+        reason: edge_geo.city && edge_geo.country ? "cf" : "caller",
+      });
+    } else {
+      // Hosting/VPN ranges also carry real visitors and backend integrations,
+      // so the event is delivered as-is — just without a doomed geo lookup.
+      const dc_asn = datacenter_asn(c.req.raw);
+      if (dc_asn !== undefined) {
+        log("info", "geo.skipped", {
+          ip: client_ip ?? "",
+          reason: "datacenter",
+          asn: dc_asn,
+        });
+      } else {
+        const external_geo = await resolve_external_geo(client_ip ?? "", c.env);
+        enriched = merge_geo_user_data(user_data, external_geo);
+      }
+    }
     const { event, test_event_code } = await build_capi_event(
       { ...payload, user_data: enriched },
       client_ip,

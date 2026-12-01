@@ -65,6 +65,34 @@ live on the single pixel row, so the route makes one database query.
    database lookup. The map is in-memory and isolate-local (not global); a
    distributed limit would need a Durable Object or KV. Returns `429`.
 
+### Bot filtering
+
+Before any of the four layers, `POST /:pixel_id/signals` drops obvious bots with
+`204 No Content`: the four pure bot ASNs (`32934` Meta, `398324`/`398705`/`398722`
+Censys — `request.cf.asn`, no `botManagement` needed on the Free plan), a missing
+`User-Agent`, or known crawler / scraper / scanner names in it
+(`facebookexternalhit`, `Googlebot`, `Bytespider`, `curl`, `python-requests`,
+`Nikto`, and others). Each drop logs `bot.dropped` with a dynamic `reason` (such
+as `asn:398324`) and the matched `asn` — never an IP or other PII — so the
+request never reaches the rate limiter, the geo lookup or Meta CAPI.
+
+A wider set of cloud, hosting and VPN ASNs (Contabo, Hetzner, AWS, Google Cloud,
+Datacamp/CDN77, M247, and others) is **not dropped**: those ranges also carry
+real backend integrations and visitors behind VPNs. For them the Worker only
+skips `resolve_external_geo()` — the event still goes to Meta CAPI with whatever
+`request.cf` and the caller supplied — and logs `geo.skipped` with
+`reason: "datacenter"` plus the `asn`.
+
+When a pixel has `enforce_browser_checks: true`, two extra consistency checks run
+after the token row is read: a missing `Accept-Language` and a `Chrome/xx` UA
+without `Sec-Fetch-Mode` are treated as spoofed and dropped with `204` as well.
+They stay off by default so backend/JWT integrations without browser headers
+keep working.
+
+On the Free plan the five included Cloudflare WAF custom rules can block the
+same traffic at the edge, before the Worker starts and consumes its request
+quota. Keep those rules in the Cloudflare dashboard, not in this repo.
+
 Layers 1, 2 and 4 are filters: their values can be copied from a page. The JWT
 is the actual boundary — it is minted with a secret the browser never has, and
 it expires within five minutes. All layers are skipped when unconfigured, so
@@ -114,19 +142,29 @@ the Worker normalizes and SHA-256 hashes before calling the Graph API:
 | `db` | `db` | `YYYYMMDD`; caller-supplied only |
 | `ct` / `st` / `zp` / `country` | same keys | Lowercase, no spaces or punctuation; auto-filled from `request.cf` |
 
-`ct`, `st`, `zp` and `country` are filled on every forwarded event from
-Cloudflare's `request.cf` (`city`, `regionCode`, `postalCode`, `country`) — no
-external call when those are present. Caller-supplied values always win,
-including already-hashed ones, so precise CRM data can override the IP estimate.
+`ct`, `st`, `zp` and `country` are filled from Cloudflare's `request.cf`
+(`city`, `regionCode`, `postalCode`, `country`), then from a fallback lookup only
+when needed. Caller-supplied values always win, including already-hashed ones,
+so precise CRM data can override the IP estimate. All four fields are extracted,
+cached and forwarded whenever a source provides them.
 
-When Cloudflare leaves a field empty, the Worker falls back to ipwho.is and then
-ipapi.co for the remaining gaps (first source wins). Configure them with
+If the caller already supplies `ct` and `country`, no lookup runs at all.
+Otherwise the Worker checks `caches.default` (the Workers Cache API, keyed by a
+SHA-256 hash of the IP) for a result resolved earlier; on a miss it asks
+ipwho.is and then ipapi.co for the remaining gaps (first source wins). The
+provider loop stops as soon as `city` and `country` are present — postal and
+region codes often do not exist for mobile or European IPs, so they are not
+worth a second provider call. Configure the providers with
 `GEO_LOOKUP_URL_PRIMARY` and `GEO_LOOKUP_URL_SECONDARY`; set either to an empty
 string to disable it, and set `GEO_LOOKUP_KEY` if your provider requires one.
 Defaults are `https://ipwho.is/{ip}?fields=city,region_code,postal,country_code`
-and `https://ipapi.co/{ip}/json/`. Lookups run after the 202 response, time out
-after 1.5 s, and are cached per IP for 24 hours (one hour for empty results,
-max 1,000 entries). Failures are skipped silently and never block CAPI delivery.
+and `https://ipapi.co/{ip}/json/`. Lookups run after the 202 response and time
+out after 1.5 s. Only populated results are cached, with a 24-hour TTL
+(`s-maxage=86400`); empty `{}` results are never cached, so the next event can
+retry. The cache is local to each Cloudflare data center and best-effort:
+entries may be evicted early, and traffic landing in another data center simply
+repeats the fallback lookup. Failures are skipped silently and never block CAPI
+delivery.
 The visitor IP is sent to those providers only when a fallback runs. City and
 postal code may be wrong under VPNs or mobile networks. `ge` and `db` have no
 such source and stay empty unless the caller supplies them.
@@ -140,7 +178,9 @@ normalization use identical rules. All hashes are computed in one parallel
 batch. The optional `opt_out` and `data_processing_options` fields are
 forwarded at event level. The `custom_data` whitelist includes Meta's standard
 keys plus `status`, `lead_event_source` and `custom_properties` (objects are
-serialized to JSON strings). No PII is written to logs.
+serialized to JSON strings). Tokens and raw event params are never logged, but
+the `geo.*` lines intentionally include the visitor IP and the resolved geo
+fields.
 
 ## Local development
 
@@ -181,9 +221,15 @@ yarn deploy
 ## Logs
 
 The Worker emits one JSON line per event: `signals.in`, `capi.ok`, `capi.fail`,
-`token.created`, `token.missing`, `token.rejected`, `signals.rejected`, and
-`signals.deprecated` (legacy JWT in the envelope). Tokens and raw event params
-are never logged. Watch them live with:
+`token.created`, `token.missing`, `token.rejected`, `signals.rejected` and
+`signals.deprecated` (legacy JWT in the envelope), `bot.dropped` for filtered
+crawlers (`reason`, plus `asn` for ASN-based drops), plus `geo.resolved` for each
+geo lookup (source, providers queried and the resolved `city`/`regionCode`/
+`postalCode`/`country`) and `geo.skipped` when the caller, Cloudflare or a
+datacenter ASN made the lookup unnecessary. Tokens and raw event params are
+never logged; the `geo.*` lines carry the visitor IP and geo fields in clear
+text by design.
+Watch them live with:
 
 ```bash
 npx wrangler tail devalon-server

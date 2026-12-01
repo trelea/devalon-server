@@ -1,5 +1,94 @@
 /** Abuse filters for the public signals endpoint. */
 
+interface CfRequestProperties {
+  asn?: number | string | null;
+}
+
+/**
+ * Networks with no legitimate traffic on the signals endpoint: Meta crawlers
+ * and Censys scanners. Safe to drop unconditionally.
+ */
+export const PURE_BOT_ASNS = new Set<number>([
+  32934, // Meta / Facebook (facebookexternalhit, meta-externalagent)
+  398324, // Censys
+  398705, // Censys
+  398722, // Censys
+]);
+
+/**
+ * Hosting, cloud and VPN networks. These also carry real backend integrations
+ * and visitors behind VPNs, so they are never dropped — only excluded from
+ * external geo lookups, where an IP-based estimate is unlikely to exist.
+ */
+export const DATACENTER_ASNS = new Set<number>([
+  36352, // ColoCrossing
+  51167, // Contabo
+  45102, // Alibaba Cloud
+  132203, // Tencent Cloud
+  136907, // Huawei Cloud
+  16509, // Amazon AWS
+  14618, // Amazon AWS (US-East legacy)
+  15169, // Google LLC
+  396982, // Google Cloud
+  8075, // Microsoft / Azure
+  14061, // DigitalOcean
+  24940, // Hetzner
+  16276, // OVH
+  63949, // Akamai Connected Cloud (Linode)
+  20473, // Vultr
+  9009, // M247
+  60068, // Datacamp / CDN77 (also NordVPN and CyberGhost exits)
+]);
+
+/** Crawlers, scrapers, scanners and CLI clients that identify themselves. */
+const BOT_UA_RE =
+  /bot|crawl|spider|slurp|facebookexternalhit|meta-externalagent|whatsapp|telegrambot|twitterbot|linkedinbot|discordbot|slackbot|headlesschrome|lighthouse|pagespeed|pingdom|uptimerobot|curl|wget|python-requests|go-http-client|bytespider|petalbot|claude-web|ia_archiver|diffbot|screaming frog|dataforseo|gtmetrix|censysinspect|expanse|zgrab|masscan|nuclei/i;
+
+/** Reads the client ASN from Cloudflare. Available on the Free plan. */
+export function get_asn(request: Request): number | undefined {
+  const cf = (request as unknown as { cf?: CfRequestProperties | null }).cf;
+  const asn = Number(cf?.asn);
+  return Number.isFinite(asn) && asn > 0 ? asn : undefined;
+}
+
+/**
+ * Cheap bot detection that runs before rate limiting or any external lookup.
+ * `cf.botManagement` is not used because it is unavailable on the Free plan.
+ */
+export function detect_bot(request: Request): string | undefined {
+  const asn = get_asn(request);
+  if (asn !== undefined && PURE_BOT_ASNS.has(asn)) return `asn:${asn}`;
+
+  const ua = request.headers.get("user-agent")?.trim();
+  if (!ua) return "missing_ua";
+  if (BOT_UA_RE.test(ua)) return "ua_bot";
+
+  return undefined;
+}
+
+/** Returns the ASN when the request comes from a hosting/VPN network. */
+export function datacenter_asn(request: Request): number | undefined {
+  const asn = get_asn(request);
+  return asn !== undefined && DATACENTER_ASNS.has(asn) ? asn : undefined;
+}
+
+/**
+ * Consistency checks for a claimed browser identity. Only call this when the
+ * pixel has `enforce_browser_checks` enabled: server/JWT integrations may
+ * legitimately omit browser-only headers.
+ */
+export function detect_header_mismatch(request: Request): string | undefined {
+  const lang = request.headers.get("accept-language")?.trim();
+  if (!lang) return "missing_accept_language";
+
+  const ua = request.headers.get("user-agent") ?? "";
+  if (/Chrome\/\d{2,}/i.test(ua) && !request.headers.get("sec-fetch-mode")) {
+    return "spoofed_chrome_ua";
+  }
+
+  return undefined;
+}
+
 /** Normalizes an admin-registered origin to `scheme://host[:port]`. */
 export function normalize_origin(value: string): string | undefined {
   try {
