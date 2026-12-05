@@ -175,7 +175,11 @@ such source and stay empty unless the caller supplies them.
 through unchanged and lowercased. `fbp`, `fbc`, `client_user_agent` and
 `client_ip_address` are also sent raw, as Meta requires. Client and server
 normalization use identical rules. All hashes are computed in one parallel
-batch. The optional `opt_out` and `data_processing_options` fields are
+batch. When an event arrives without `fbc`, the collector rebuilds it from an
+`fbclid` in `event_source_url` or `referrer` (the event timestamp becomes the
+creation time) and forwards `referrer_url` at event level. The `signals.in`
+line records `fbc_source` as `payload`, `event_source_url`, `referrer` or
+`none`. The optional `opt_out` and `data_processing_options` fields are
 forwarded at event level. The `custom_data` whitelist includes Meta's standard
 keys plus `status`, `lead_event_source` and `custom_properties` (objects are
 serialized to JSON strings). Tokens and raw event params are never logged, but
@@ -220,10 +224,11 @@ yarn deploy
 
 ## Logs
 
-The Worker emits one JSON line per event: `signals.in`, `capi.ok`, `capi.fail`,
-`token.created`, `token.missing`, `token.rejected`, `signals.rejected` and
-`signals.deprecated` (legacy JWT in the envelope), `bot.dropped` for filtered
-crawlers (`reason`, plus `asn` for ASN-based drops), plus `geo.resolved` for each
+The Worker emits one JSON line per event: `signals.in` (including `has_fbc`,
+`has_fbp` and `fbc_source`), `capi.ok`, `capi.fail`, `token.created`,
+`token.missing`, `token.rejected`, `signals.rejected` and `signals.deprecated`
+(legacy JWT in the envelope), `bot.dropped` for filtered crawlers (`reason`,
+plus `asn` for ASN-based drops), plus `geo.resolved` for each
 geo lookup (source, providers queried and the resolved `city`/`regionCode`/
 `postalCode`/`country`) and `geo.skipped` when the caller, Cloudflare or a
 datacenter ASN made the lookup unnecessary. Tokens and raw event params are

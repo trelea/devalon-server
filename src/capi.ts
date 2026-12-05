@@ -60,6 +60,7 @@ export interface MetaCapiEvent {
   event_id: string;
   action_source: "website";
   event_source_url?: string;
+  referrer_url?: string;
   user_data: Record<string, unknown>;
   custom_data?: Record<string, unknown>;
   order_id?: string;
@@ -185,6 +186,66 @@ function normalize_country(value: string): string {
   return value.replace(NON_LETTER, "").toLowerCase();
 }
 
+const FBCLID_PATTERN = /^[A-Za-z0-9_.-]{1,256}$/;
+
+export type FbcSource = "payload" | "event_source_url" | "referrer" | "none";
+
+export interface FbcDerivation {
+  fbc?: string;
+  source: FbcSource;
+}
+
+/** Reads a Meta click id from an absolute URL. Case is preserved. */
+function fbclid_from_url(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+
+  try {
+    const fbclid = new URL(value).searchParams.get("fbclid");
+    return fbclid && FBCLID_PATTERN.test(fbclid) ? fbclid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Meta expects milliseconds; event_time is in seconds. */
+function fbc_creation_time(event_time: number): number {
+  return Number.isFinite(event_time) && event_time > 0
+    ? Math.floor(event_time * 1000)
+    : Date.now();
+}
+
+/**
+ * Returns the caller's `fbc` when present. Otherwise rebuilds it from the
+ * landing URL or referrer, which rescues events when the cookie was blocked or
+ * JavaScript had not run yet. Never normalizes the click id itself.
+ */
+export function derive_fbc(
+  payload: Pick<
+    SignalPayload,
+    "fbc" | "event_source_url" | "referrer" | "event_time"
+  >,
+): FbcDerivation {
+  if (payload.fbc) return { fbc: payload.fbc, source: "payload" };
+
+  const from_source = fbclid_from_url(payload.event_source_url);
+  if (from_source) {
+    return {
+      fbc: `fb.1.${fbc_creation_time(payload.event_time)}.${from_source}`,
+      source: "event_source_url",
+    };
+  }
+
+  const from_referrer = fbclid_from_url(payload.referrer);
+  if (from_referrer) {
+    return {
+      fbc: `fb.1.${fbc_creation_time(payload.event_time)}.${from_referrer}`,
+      source: "referrer",
+    };
+  }
+
+  return { source: "none" };
+}
+
 /**
  * Builds one Meta server event. PII is normalized and hashed here, at the
  * boundary to Meta; fbp/fbc/IP/UA, lead_id and external_id are deliberately
@@ -268,7 +329,8 @@ export async function build_capi_event(
   };
   if (payload.user_agent) user_data.client_user_agent = payload.user_agent;
   if (payload.fbp) user_data.fbp = payload.fbp;
-  if (payload.fbc) user_data.fbc = payload.fbc;
+  const fbc = derive_fbc(payload);
+  if (fbc.fbc) user_data.fbc = fbc.fbc;
   if (client_ip) user_data.client_ip_address = client_ip;
 
   const custom_data: Record<string, unknown> = {};
@@ -284,6 +346,7 @@ export async function build_capi_event(
   }
 
   const event_source_url = payload.event_source_url || payload.referrer || "";
+  const referrer_url = payload.referrer || "";
   const processing_options = Array.isArray(payload.data_processing_options)
     ? payload.data_processing_options.filter(
         (item): item is string => typeof item === "string",
@@ -296,6 +359,7 @@ export async function build_capi_event(
     event_id: payload.event_id,
     action_source: "website",
     ...(event_source_url ? { event_source_url } : {}),
+    ...(referrer_url ? { referrer_url } : {}),
     user_data,
     ...(Object.keys(custom_data).length > 0 ? { custom_data } : {}),
     ...(typeof params.order_id === "string" && params.order_id

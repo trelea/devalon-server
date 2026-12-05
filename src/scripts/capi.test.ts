@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
-import { build_capi_event, type SignalPayload } from "../capi.js";
+import {
+  build_capi_event,
+  derive_fbc,
+  type SignalPayload,
+} from "../capi.js";
 
 const sha = (value: string): string =>
   createHash("sha256").update(value).digest("hex");
@@ -120,5 +124,72 @@ describe("build_capi_event user_data", () => {
     );
     assert.deepEqual(event.user_data.fn, [sha("specific")]);
     assert.deepEqual(event.user_data.ln, [sha("person")]);
+  });
+});
+
+describe("build_capi_event fbc fallback", () => {
+  it("derives fbc from event_source_url when the payload has none", async () => {
+    const { event } = await build_capi_event(
+      payload(
+        {},
+        {
+          event_time: 1795538469,
+          event_source_url: "https://example.com/landing?fbclid=AbC_123",
+        },
+      ),
+    );
+
+    assert.equal(event.user_data.fbc, "fb.1.1795538469000.AbC_123");
+  });
+
+  it("falls back to referrer when event_source_url has no fbclid", async () => {
+    const { event } = await build_capi_event(
+      payload(
+        {},
+        {
+          event_time: 1795538469,
+          event_source_url: "https://example.com/cart",
+          referrer: "https://example.com/landing?fbclid=Ref_456",
+        },
+      ),
+    );
+
+    assert.equal(event.user_data.fbc, "fb.1.1795538469000.Ref_456");
+  });
+
+  it("keeps the caller's fbc verbatim and prefers it over URLs", async () => {
+    const { event } = await build_capi_event(
+      payload(
+        {},
+        {
+          fbc: "fb.1.111.Builder_Click.ABCDEFGH",
+          event_source_url: "https://example.com/?fbclid=FromUrl",
+        },
+      ),
+    );
+
+    assert.equal(event.user_data.fbc, "fb.1.111.Builder_Click.ABCDEFGH");
+  });
+
+  it("ignores an invalid fbclid and reports the source", async () => {
+    const derivation = derive_fbc({
+      event_time: 1795538469,
+      event_source_url: "https://example.com/?fbclid=bad%20value",
+      referrer: "",
+    });
+    assert.deepEqual(derivation, { source: "none" });
+
+    const { event } = await build_capi_event(
+      payload({}, { event_source_url: "https://example.com/?fbclid=bad%20value" }),
+    );
+    assert.equal(event.user_data.fbc, undefined);
+  });
+
+  it("forwards referrer_url without changing case", async () => {
+    const { event } = await build_capi_event(
+      payload({}, { referrer: "https://facebook.com/Ad?fbclid=AbC" }),
+    );
+
+    assert.equal(event.referrer_url, "https://facebook.com/Ad?fbclid=AbC");
   });
 });

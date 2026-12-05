@@ -4,6 +4,7 @@ import { sql } from "kysely";
 import {
   CapiError,
   build_capi_event,
+  derive_fbc,
   send_to_meta,
   type MetaCapiResult,
   type SignalPayload,
@@ -612,12 +613,16 @@ app.post("/:pixel_id/signals", async (c) => {
       : {}),
   };
 
+  const fbc = derive_fbc(payload);
+  if (fbc.fbc) payload.fbc = fbc.fbc;
+
   log("info", "signals.in", {
     pixel_id,
     event_name: payload.event_name,
     event_id: payload.event_id,
     has_fbp: Boolean(payload.fbp),
     has_fbc: Boolean(payload.fbc),
+    fbc_source: fbc.source,
     has_user_data: Boolean(
       payload.user_data && Object.keys(payload.user_data).length > 0,
     ),
